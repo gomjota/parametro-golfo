@@ -1,0 +1,1502 @@
+"""Faro v6: low-active fine-grained MoE 1.9B-token Minigolfo candidate.
+
+Distinct from the public top entries while reusing attributed public ideas:
+14L x d=320 decoupled attention (Q=256/KV=128), MoE-48 top-3 + gated shared,
+Spline-KAN7, ROSA at layer 0 and mid-depth, U-Net per-channel skips, Canon-ABCD,
+GatedV, Delta-Block residuals, and an original wide shared lexical memory
+(8 coprime ByteLevel/UTF-8 tables, 96 channels) read with matched-filter
+collision gates, low-rank context gates, OSR-separated unigram/n-gram streams
+and PLE rank-32/16 at every layer.  Output is an 11-branch adaptive mixture:
+generative + 4-head multilinear pointer + 4 discounted exact suffixes +
+5-6gram/skip + canonical suffix branch, routed with 14 exact statistics.
+
+Nothing here is uploaded automatically.
+"""
+from __future__ import annotations
+
+import math
+from typing import List
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers import PretrainedConfig, PreTrainedModel
+from transformers.modeling_outputs import CausalLMOutput
+
+
+class FaroConfig(PretrainedConfig):
+    model_type = "faro"
+
+    def __init__(
+        self,
+        vocab_size: int = 16384,
+        hidden_size: int = 320,
+        num_hidden_layers: int = 14,
+        intermediate_size: int = 1216,
+        attn_dim: int = 256,
+        head_dim: int = 64,
+        num_kv_heads: int = 2,
+        ffn_act: str = "splinekan7",
+        attn_res: str = "delta_block",
+        attn_res_block_layers: int = 4,
+        depth_route_dim: int = 80,
+        gated_v: bool = True,
+        rope_dim: int = 64,
+        canon_conv: bool = True,
+        canon_mode: str = "abcd",
+        xsa: bool = True,
+        gated: bool = True,
+        value_residual: bool = True,
+        intra_doc_mask: bool = True,
+        lag2: bool = True,
+        esc_mix: bool = True,
+        unet_skips: bool = True,
+        unet_per_channel: bool = True,
+        rosa_layer0: bool = True,
+        rosa_max_order: int = 6,
+        rosa_mid_canon: bool = True,
+        # MoE
+        moe_layers: tuple[int, ...] = tuple(range(14)),
+        moe_experts: int = 48,
+        moe_topk: int = 3,
+        moe_shared: bool = True,
+        moe_shared_dim: int = 448,
+        moe_expert_dim: int = 256,
+        moe_shared_gate: bool = True,
+        moe_bias_balance: bool = True,
+        moe_aux_weight: float = 0.005,
+        # Lexical memory + PLE reader
+        lex_tables: int = 8,
+        lex_buckets: int = 262144,
+        lex_dim: int = 96,
+        lex_bytelevel: bool = True,
+        uni_dim: int = 32,
+        ple_sites: int = 13,
+        ple_input: bool = True,
+        ple_conv: bool = True,
+        ple_separate: bool = True,
+        ple_mf: bool = True,
+        ple_mf_dim: int = 32,
+        ple_ctx_gate: bool = True,
+        ple_ctx_rank: int = 16,
+        ple_rank_h: int = 32,
+        ple_rank_u: int = 16,
+        # Output branches
+        pointer: int = 128,
+        pointer_heads: int = 4,
+        pointer_scale: float = 1.65,
+        pointer_dist_buckets: int = 32,
+        pointer_null_key: bool = True,
+        pointer_freq_bias: bool = True,
+        pointer_lex_bias: bool = True,
+        pointer_multilayer: bool = True,
+        adaptive_output: bool = True,
+        suffix_branch: bool = True,
+        suffix_discount_v5: bool = True,
+        canon_suffix_branch: bool = True,
+        suffix_recency_decay: float = 0.5,
+        z_loss_weight: float = 1e-4,
+        logit_calib: bool = True,
+        max_position_embeddings: int = 1000,
+        bos_token_id: int = 0,
+        eos_token_id: int = 1,
+        use_cache: bool = False,
+        tie_word_embeddings: bool = False,
+        **kw,
+    ):
+        super().__init__(
+            vocab_size=vocab_size,
+            bos_token_id=bos_token_id,
+            eos_token_id=eos_token_id,
+            use_cache=use_cache,
+            tie_word_embeddings=tie_word_embeddings,
+            **kw,
+        )
+        self.hidden_size = hidden_size
+        self.num_hidden_layers = num_hidden_layers
+        self.intermediate_size = intermediate_size
+        self.attn_dim = int(attn_dim) if int(attn_dim) > 0 else hidden_size
+        self.head_dim = head_dim
+        self.num_attention_heads = self.attn_dim // head_dim
+        self.num_kv_heads = num_kv_heads
+        self.ffn_act = ffn_act
+        self.attn_res = attn_res
+        self.attn_res_block_layers = attn_res_block_layers
+        self.depth_route_dim = depth_route_dim
+        self.gated_v = gated_v
+        self.rope_dim = rope_dim
+        self.canon_conv = canon_conv
+        self.canon_mode = canon_mode
+        self.xsa = xsa
+        self.gated = gated
+        self.value_residual = value_residual
+        self.intra_doc_mask = intra_doc_mask
+        self.lag2 = lag2
+        self.esc_mix = esc_mix
+        self.unet_skips = unet_skips
+        self.unet_per_channel = unet_per_channel
+        self.rosa_layer0 = rosa_layer0
+        self.rosa_max_order = rosa_max_order
+        self.rosa_mid_canon = rosa_mid_canon
+        self.moe_layers = tuple(moe_layers)
+        self.moe_experts = moe_experts
+        self.moe_topk = moe_topk
+        self.moe_shared = moe_shared
+        self.moe_shared_dim = moe_shared_dim
+        self.moe_expert_dim = moe_expert_dim
+        self.moe_shared_gate = moe_shared_gate
+        self.moe_bias_balance = moe_bias_balance
+        self.moe_aux_weight = moe_aux_weight
+        self.lex_tables = int(lex_tables)
+        self.lex_buckets = lex_buckets
+        self.lex_dim = lex_dim
+        self.lex_bytelevel = lex_bytelevel
+        self.uni_dim = uni_dim
+        self.ple_sites = ple_sites
+        self.ple_input = ple_input
+        self.ple_conv = ple_conv
+        self.ple_separate = ple_separate
+        self.ple_mf = ple_mf
+        self.ple_mf_dim = ple_mf_dim
+        self.ple_ctx_gate = ple_ctx_gate
+        self.ple_ctx_rank = ple_ctx_rank
+        self.ple_rank_h = ple_rank_h
+        self.ple_rank_u = ple_rank_u
+        self.pointer = pointer
+        self.pointer_heads = pointer_heads
+        self.pointer_scale = pointer_scale
+        self.pointer_dist_buckets = pointer_dist_buckets
+        self.pointer_null_key = pointer_null_key
+        self.pointer_freq_bias = pointer_freq_bias
+        self.pointer_lex_bias = pointer_lex_bias
+        self.pointer_multilayer = pointer_multilayer
+        self.adaptive_output = adaptive_output
+        self.suffix_branch = suffix_branch
+        self.suffix_discount_v5 = suffix_discount_v5
+        self.canon_suffix_branch = canon_suffix_branch
+        self.suffix_recency_decay = suffix_recency_decay
+        self.z_loss_weight = z_loss_weight
+        self.logit_calib = logit_calib
+        self.max_position_embeddings = max_position_embeddings
+
+
+def rms_norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    return F.rms_norm(x, (x.size(-1),), eps=eps)
+
+
+def _is_prime(n: int) -> bool:
+    if n < 2:
+        return False
+    if n % 2 == 0:
+        return n == 2
+    d = 3
+    while d * d <= n:
+        if n % d == 0:
+            return False
+        d += 2
+    return True
+
+
+def _primes_below(buckets: int, count: int) -> tuple[int, ...]:
+    out: list[int] = []
+    n = max(2, int(buckets))
+    while len(out) < count:
+        if _is_prime(n):
+            out.append(n)
+        n -= 1
+    return tuple(out)
+
+
+def _ple_layer_indices(num_layers: int, sites: int) -> tuple[int, ...]:
+    """Per-layer PLE sites. Default: every layer 1..L-1 (input injection is layer 0)."""
+    if sites <= 0:
+        return ()
+    if sites >= num_layers - 1:
+        return tuple(range(1, num_layers))
+    # evenly spaced among layers 1..L-1
+    avail = list(range(1, num_layers))
+    k = min(sites, len(avail))
+    return tuple(sorted({avail[min(len(avail) - 1, int(math.floor((i + 0.5) * len(avail) / k)))] for i in range(k)}))
+
+
+def rotate_partial(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, rope_dim: int) -> torch.Tensor:
+    xn = rms_norm(x)
+    if rope_dim >= x.size(-1):
+        a, b = xn.chunk(2, dim=-1)
+        return torch.cat((a * cos - b * sin, b * cos + a * sin), dim=-1)
+    first = xn[..., :rope_dim]
+    rest = xn[..., rope_dim:]
+    a, b = first.chunk(2, dim=-1)
+    rot = torch.cat((a * cos - b * sin, b * cos + a * sin), dim=-1)
+    return torch.cat((rot, rest), dim=-1)
+
+
+class CausalCanonConv(nn.Module):
+    """Depthwise causal short convolution (k=4), <eos> reset, identity init."""
+
+    def __init__(self, width: int, k: int = 4):
+        super().__init__()
+        self.k = k
+        w = torch.zeros(k, width)
+        w[0] = 1.0
+        self.weight = nn.Parameter(w)
+
+    def forward(self, x: torch.Tensor, doc_id: torch.Tensor) -> torch.Tensor:
+        b, t, d = x.shape
+        w = self.weight.to(x.dtype)
+        out = x * w[0]
+        for off in range(1, self.k):
+            if off >= t:
+                break
+            shifted = F.pad(x[:, :-off, :], (0, 0, off, 0))
+            same_doc = doc_id[:, off:] == doc_id[:, :-off]
+            same_doc = F.pad(same_doc, (off, 0), value=False)
+            out = out + (shifted * same_doc.unsqueeze(-1).to(x.dtype)) * w[off]
+        return out
+
+
+def apply_spline_kan(x: torch.Tensor, coeff: torch.Tensor) -> torch.Tensor:
+    """7-knot C1 quadratic per-channel spline; exact ReLU^2 at init."""
+    a, b, c, d1, d2, d3, e1, e2, e3 = coeff.float().unbind(0)
+    z = x.float()
+    zp = z.relu()
+    zn = (-z).relu()
+    y = a * z + b * zp.square() - c * zn.square()
+    y = (
+        y
+        + d1 * (z - 0.75).relu().square()
+        + d2 * (z - 1.75).relu().square()
+        + d3 * (z - 3.0).relu().square()
+        - e1 * (-z - 0.75).relu().square()
+        - e2 * (-z - 1.75).relu().square()
+        - e3 * (-z - 3.0).relu().square()
+    )
+    return y.to(x.dtype)
+
+
+def init_spline_coeff(width: int, act: str = "splinekan7") -> nn.Parameter:
+    init = torch.zeros(9, width, dtype=torch.float32)
+    init[1] = 1.0
+    return nn.Parameter(init)
+
+
+class DenseFFN(nn.Module):
+    def __init__(self, d: int, h: int, canon_d: bool = False, ffn_act: str = "splinekan7"):
+        super().__init__()
+        self.up = nn.Linear(d, h, bias=False)
+        self.down = nn.Linear(h, d, bias=False)
+        self.spline_coeff = init_spline_coeff(h, ffn_act) if ffn_act.startswith("splinekan") else None
+        self.canon_d = CausalCanonConv(h) if canon_d else None
+
+    def forward(self, z: torch.Tensor, doc_id: torch.Tensor | None = None) -> torch.Tensor:
+        h = self.up(z)
+        if self.canon_d is not None and doc_id is not None:
+            h = self.canon_d(h, doc_id)
+        if self.spline_coeff is not None:
+            h = apply_spline_kan(h, self.spline_coeff)
+        else:
+            h = F.relu(h).square()
+        return self.down(h)
+
+
+class _DepthMixFn(torch.autograd.Function):
+    """Additive Delta-Block depth routing with low-rank sliced keys.
+
+    The caller appends one zero (null) source so token-wise routing can fall
+    back to the identity stream.  All active sources are full-width values;
+    routing keys use the last r coordinates of each source (S-LR-AttnRes).
+    """
+
+    @staticmethod
+    def forward(ctx, weight, norm_gain, s0, s1, s2, s3, s4, active_count):
+        sources = [s0, s1, s2, s3, s4][:active_count]
+        r = weight.numel()
+        wg = weight.float() * norm_gain.float()
+        logits = []
+        for v in sources:
+            vk = v[..., -r:].float()
+            sc = torch.rsqrt(vk.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+            logits.append((vk * sc * wg).sum(dim=-1))
+        logits = torch.stack(logits, dim=0)
+        alpha = logits.softmax(dim=0)
+        out = torch.zeros_like(sources[0], dtype=torch.float32)
+        for i, v in enumerate(sources):
+            out.add_(alpha[i].unsqueeze(-1) * v.float())
+        ctx.save_for_backward(weight, norm_gain, alpha, *sources)
+        ctx.active_count = active_count
+        ctx.route_dim = r
+        return out.to(sources[0].dtype)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        saved = ctx.saved_tensors
+        weight, norm_gain, alpha = saved[0], saved[1], saved[2]
+        sources = saved[3:]
+        r = ctx.route_dim
+        w = weight.float()
+        g = norm_gain.float()
+        wg = w * g
+        dh = grad_out.float()
+        dalpha = torch.stack([(dh * v.float()).sum(dim=-1) for v in sources], dim=0)
+        dlogits = alpha * (dalpha - (alpha * dalpha).sum(dim=0, keepdim=True))
+        dwg = torch.zeros_like(wg)
+        grads = []
+        inv_r = 1.0 / r
+        for i, v in enumerate(sources):
+            gv = alpha[i].unsqueeze(-1).float() * dh
+            vk = v[..., -r:].float()
+            sc = torch.rsqrt(vk.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+            p = vk * sc
+            dlogit = dlogits[i]
+            dwg.add_((dlogit.unsqueeze(-1) * p).sum(dim=(0, 1)))
+            dp = dlogit.unsqueeze(-1) * wg
+            dot_dp_vk = (dp * vk).sum(dim=-1, keepdim=True)
+            gvk = dp * sc + vk * (dot_dp_vk * (-sc.pow(3) * inv_r))
+            gv[..., -r:] = gv[..., -r:] + gvk
+            grads.append(gv.to(v.dtype))
+        zero = torch.zeros_like(grads[0])
+        out_grads = [grads[i] if i < ctx.active_count else zero for i in range(5)]
+        return (
+            (dwg * g).to(weight.dtype),
+            (dwg * w).to(norm_gain.dtype),
+            out_grads[0], out_grads[1], out_grads[2], out_grads[3], out_grads[4],
+            None,
+        )
+
+
+class DepthMix(nn.Module):
+    def __init__(self, d: int, route_dim: int = 80):
+        super().__init__()
+        self.route_dim = min(int(route_dim), int(d))
+        self.q = nn.Parameter(torch.zeros(self.route_dim))
+        self.norm_gain = nn.Parameter(torch.ones(self.route_dim))
+
+    def forward(self, sources: List[torch.Tensor], ref: torch.Tensor) -> torch.Tensor:
+        # Append one null (zero) source so softmax always has an identity fallback.
+        if not sources:
+            return torch.zeros_like(ref)
+        assert len(sources) <= 4, f"Delta Block supports at most 4 real sources, got {len(sources)}"
+        s = list(sources)
+        zero = torch.zeros_like(s[0])
+        s.append(zero)
+        n = len(s)
+        while len(s) < 5:
+            s.append(zero)
+        out = _DepthMixFn.apply(self.q, self.norm_gain, s[0], s[1], s[2], s[3], s[4], n)
+        return out
+
+
+def _moe_dispatch_fallback(
+    sorted_x: torch.Tensor,
+    load: torch.Tensor,
+    d: int,
+    expand: nn.ModuleList,
+    reduce: nn.ModuleList,
+    shared_spline: torch.Tensor | None,
+) -> torch.Tensor:
+    chunks = sorted_x.split(load.tolist())
+    outs = []
+    for t_c, up_m, dn_m in zip(chunks, expand, reduce):
+        if t_c.numel() == 0:
+            outs.append(t_c.new_empty((0, d)))
+        else:
+            h_mid = up_m(t_c)
+            if shared_spline is not None:
+                h_mid = apply_spline_kan(h_mid, shared_spline)
+            else:
+                h_mid = F.relu(h_mid).square()
+            outs.append(dn_m(h_mid))
+    return torch.cat(outs, dim=0)
+
+
+_COMPILED_SPLINE = None
+_FORCE_EXACT_MOE = False
+
+
+def _spline_eager_or_compiled(x: torch.Tensor, coeff: torch.Tensor) -> torch.Tensor:
+    """Fused spline for the eager padded MoE (CUDA only); CPU keeps eager."""
+    global _COMPILED_SPLINE
+    if x.is_cuda and coeff.is_cuda:
+        if _COMPILED_SPLINE is None:
+            _COMPILED_SPLINE = torch.compile(apply_spline_kan, dynamic=True)
+        return _COMPILED_SPLINE(x, coeff)
+    return apply_spline_kan(x, coeff)
+
+
+def _moe_dispatch_padded(
+    x: torch.Tensor,
+    top_idx: torch.Tensor,
+    top_w: torch.Tensor,
+    expand: nn.ModuleList,
+    reduce: nn.ModuleList,
+    shared_spline: torch.Tensor | None,
+    cap_factor: float = 1.0,
+) -> torch.Tensor:
+    """Token routing via one fixed-capacity batched expert GEMM + batched overflow.
+
+    Used on CUDA SM<90 where F.grouped_mm is unavailable.  Every expert gets
+    ceil(cap_factor * mean_load) slots in one batched GEMM/spline; assignments
+    above that capacity are gathered per overflow expert, projected up in a
+    loop, splined once as one concatenated tensor, projected down and added
+    exactly.  With cap_factor=1.0, padded + overflow expert work is only the
+    unavoidable load-imbalance deficit (about 7-8% on this 48-expert router).
+    """
+    n_tok, k = top_idx.shape
+    e_cnt = len(expand)
+    d = x.size(-1)
+    flat_idx = top_idx.reshape(-1)
+    flat_w = top_w.reshape(-1).to(x.dtype)
+    m_total = flat_idx.numel()
+    cap = max(1, int(math.ceil((m_total / e_cnt) * cap_factor)))
+    order = torch.argsort(flat_idx)
+    sorted_e = flat_idx[order]
+    counts = torch.bincount(flat_idx, minlength=e_cnt)
+    offsets = torch.cumsum(counts, 0) - counts
+    positions = torch.arange(m_total, device=x.device, dtype=torch.long)
+    rank = positions - offsets[sorted_e]
+    tok_sorted = order // k
+    w_sorted = flat_w[order]
+    in_pad = rank < cap
+    slots = sorted_e[in_pad] * cap + rank[in_pad]
+    pad_idx = torch.zeros(e_cnt * cap, dtype=torch.long, device=x.device)
+    pad_w = torch.zeros(e_cnt * cap, dtype=x.dtype, device=x.device)
+    pad_idx[slots] = tok_sorted[in_pad]
+    pad_w[slots] = w_sorted[in_pad]
+    px = x[pad_idx].reshape(e_cnt, cap, d)
+    w_up = torch.stack([m.weight for m in expand], dim=0).transpose(1, 2)
+    w_dn = torch.stack([m.weight for m in reduce], dim=0).transpose(1, 2)
+    h_mid = torch.bmm(px, w_up)
+    if shared_spline is not None:
+        h_mid = _spline_eager_or_compiled(h_mid, shared_spline)
+    else:
+        h_mid = F.relu(h_mid).square()
+    y = torch.bmm(h_mid, w_dn).reshape(-1, d) * pad_w.reshape(-1, 1)
+    out = x.new_zeros((n_tok, d)).index_add(0, pad_idx, y)
+
+    counts_l = counts.tolist()
+    offs_l = offsets.tolist()
+    active = [e for e in range(e_cnt) if counts_l[e] > cap]
+    if active:
+        tok_segs: list[torch.Tensor] = []
+        w_segs: list[torch.Tensor] = []
+        h_segs: list[torch.Tensor] = []
+        for e in active:
+            s = offs_l[e] + cap
+            t = offs_l[e] + counts_l[e]
+            tk = tok_sorted[s:t]
+            tok_segs.append(tk)
+            w_segs.append(w_sorted[s:t])
+            h_segs.append(expand[e](x[tk]))
+        h_all = torch.cat(h_segs, dim=0)
+        if shared_spline is not None:
+            h_all = _spline_eager_or_compiled(h_all, shared_spline)
+        else:
+            h_all = F.relu(h_all).square()
+        y_segs = []
+        start = 0
+        for e, ws in zip(active, w_segs):
+            n = ws.numel()
+            y_segs.append(reduce[e](h_all[start : start + n]) * ws.unsqueeze(-1))
+            start += n
+        out = out.index_add(0, torch.cat(tok_segs, dim=0), torch.cat(y_segs, dim=0))
+    return out
+
+
+if hasattr(torch, "compiler") and hasattr(torch.compiler, "disable"):
+    _moe_dispatch_fallback = torch.compiler.disable(_moe_dispatch_fallback)
+    _moe_dispatch_padded = torch.compiler.disable(_moe_dispatch_padded)
+
+
+def _moe_grouped_available(x: torch.Tensor) -> bool:
+    if not (
+        x.is_cuda
+        and hasattr(F, "grouped_mm")
+        and (x.dtype == torch.bfloat16 or torch.is_autocast_enabled("cuda"))
+    ):
+        return False
+    try:
+        major, _minor = torch.cuda.get_device_capability(x.device)
+    except Exception:
+        return False
+    return major >= 8
+
+
+class FaroBlock(nn.Module):
+    def __init__(self, c: FaroConfig, layer_idx: int):
+        super().__init__()
+        d = c.hidden_size
+        self.d = d
+        self.head_dim = c.head_dim
+        self.q_dim = c.attn_dim
+        self.heads = self.q_dim // c.head_dim
+        self.kv_heads = c.num_kv_heads
+        self.kv_dim = self.kv_heads * c.head_dim
+        assert self.heads % self.kv_heads == 0
+        self.layer_idx = layer_idx
+        self.rope_dim = c.rope_dim
+        self.xsa = c.xsa
+        self.gated_v = c.gated_v
+        self.use_vres = c.value_residual and layer_idx > 0
+        self.use_dense = layer_idx not in set(c.moe_layers)
+        self.is_moe = not self.use_dense
+
+        self.gate = nn.Parameter(torch.zeros(self.heads * self.heads)) if c.gated else None
+        self.qkv = nn.Linear(d, self.q_dim + 2 * self.kv_dim, bias=False)
+        if c.canon_conv and c.canon_mode == "abcd":
+            self.canon_b = CausalCanonConv(self.q_dim + 2 * self.kv_dim)
+        else:
+            self.canon_b = None
+        self.proj = nn.Linear(self.q_dim, d, bias=False)
+        self.gain = nn.Parameter(torch.full((self.heads, 1, 1), 1.5))
+        if self.use_vres:
+            self.v_lambda = nn.Parameter(torch.full((1, self.kv_heads, 1, 1), 0.15))
+        self.canon_a = CausalCanonConv(d) if c.canon_conv else None
+        self.canon_c = CausalCanonConv(d) if c.canon_conv else None
+
+        if self.use_dense:
+            self.ffn = DenseFFN(d, c.intermediate_size, canon_d=(c.canon_conv and c.canon_mode == "abcd"), ffn_act=c.ffn_act)
+            self.router = None
+            self.shared_ffn = None
+            self.shared_gate = None
+        else:
+            self.ffn = None
+            self.router = nn.Linear(d, c.moe_experts, bias=False)
+            if c.moe_bias_balance:
+                self.register_buffer("router_bias", torch.zeros(c.moe_experts))
+            self.shared_ffn = (
+                DenseFFN(d, c.moe_shared_dim, canon_d=(c.canon_conv and c.canon_mode == "abcd"), ffn_act=c.ffn_act)
+                if c.moe_shared else None
+            )
+            self.shared_gate = nn.Linear(d, 1, bias=False) if (c.moe_shared and c.moe_shared_gate) else None
+            self.expand = nn.ModuleList(nn.Linear(d, c.moe_expert_dim, bias=False) for _ in range(c.moe_experts))
+            self.reduce = nn.ModuleList(nn.Linear(c.moe_expert_dim, d, bias=False) for _ in range(c.moe_experts))
+            self.moe_spline_coeff = init_spline_coeff(c.moe_expert_dim, c.ffn_act) if c.ffn_act.startswith("splinekan") else None
+            self._last_load = None
+
+    def _attention(self, z, cos, sin, v0, attn_mask, doc):
+        b, t, d = z.shape
+        qkv = self.qkv(z)
+        if self.canon_b is not None:
+            qkv = self.canon_b(qkv, doc)
+        q, k, v = qkv.split([self.q_dim, self.kv_dim, self.kv_dim], dim=-1)
+        q = q.view(b, t, self.heads, self.head_dim).transpose(1, 2)
+        k = k.view(b, t, self.kv_heads, self.head_dim).transpose(1, 2)
+        v = v.view(b, t, self.kv_heads, self.head_dim).transpose(1, 2)
+
+        if self.gated_v:
+            v = F.silu(v)
+        v0_out = v if v0 is None else v0
+        if v0 is not None and self.use_vres:
+            lam = self.v_lambda.to(v.dtype)
+            v = (1.0 - lam) * v + lam * v0
+
+        q = rotate_partial(q, cos, sin, self.rope_dim) * self.gain.to(q.dtype)
+        k = rotate_partial(k, cos, sin, self.rope_dim)
+
+        if self.kv_heads != self.heads:
+            rep = self.heads // self.kv_heads
+            k_full = k.repeat_interleave(rep, dim=1)
+            v_full = v.repeat_interleave(rep, dim=1)
+        else:
+            k_full, v_full = k, v
+
+        if attn_mask is not None:
+            a = F.scaled_dot_product_attention(q, k_full, v_full, attn_mask=attn_mask)
+        else:
+            a = F.scaled_dot_product_attention(q, k_full, v_full, is_causal=True)
+
+        if self.xsa:
+            u = F.normalize(v_full.float(), dim=-1, eps=1e-6).to(a.dtype)
+            a = a - (a * u).sum(-1, keepdim=True) * u
+        a = a.transpose(1, 2)
+        if self.gate is not None:
+            gate = F.linear(z[..., :self.heads], self.gate.view(self.heads, self.heads))
+            a = a * (2.0 * gate.sigmoid()).unsqueeze(-1)
+        return self.proj(a.reshape(b, t, self.q_dim)), v0_out
+
+    def _route_moe(self, z: torch.Tensor):
+        c = self.config_ref
+        x = z.reshape(-1, self.d)
+        n_tok = x.size(0)
+        scores = self.router(x).float()
+        sel_scores = scores + self.router_bias if c.moe_bias_balance else scores
+        k = c.moe_topk
+        if k == 1:
+            _, idx = sel_scores.max(-1)
+            raw_val = scores.gather(-1, idx[:, None]).squeeze(-1)
+            flat_idx = idx
+            flat_x = x
+            flat_w = (2.0 * raw_val.sigmoid()).to(x.dtype)
+        else:
+            _, top_idx = sel_scores.topk(k, dim=-1)
+            raw_top = scores.gather(-1, top_idx)
+            # Sigmoid-normalized top-k routing (DeepSeek-V3 / GLM-4-MoE style)
+            raw_sig = raw_top.sigmoid()
+            top_w = (raw_sig / raw_sig.sum(dim=-1, keepdim=True).clamp_min(1e-6)).to(x.dtype)
+            flat_idx = top_idx.reshape(-1)
+            flat_x = x.repeat_interleave(k, dim=0)
+            flat_w = top_w.reshape(-1)
+
+        load = torch.bincount(flat_idx, minlength=c.moe_experts)
+        if _moe_grouped_available(x) and not _FORCE_EXACT_MOE:
+            order = flat_idx.argsort()
+            sorted_x = flat_x[order]
+            offs = load.cumsum(0, dtype=torch.int32)
+            sx = sorted_x.bfloat16()
+            w_up = torch.stack([m.weight for m in self.expand]).bfloat16()
+            w_dn = torch.stack([m.weight for m in self.reduce]).bfloat16()
+            h_mid = F.grouped_mm(sx, w_up.mT, offs=offs)
+            if self.moe_spline_coeff is not None:
+                h_mid = apply_spline_kan(h_mid, self.moe_spline_coeff)
+            else:
+                h_mid = F.relu(h_mid).square()
+            h_mid = h_mid.bfloat16()
+            sorted_y = F.grouped_mm(h_mid, w_dn.mT, offs=offs).to(x.dtype)
+            unsorted = torch.empty_like(sorted_y).index_copy_(0, order, sorted_y)
+            weighted = unsorted * flat_w[:, None]
+            out = weighted.view(n_tok, k, self.d).sum(dim=1) if k > 1 else weighted
+        elif x.is_cuda and not _FORCE_EXACT_MOE:
+            if k > 1:
+                out = _moe_dispatch_padded(x, top_idx, top_w, self.expand, self.reduce, self.moe_spline_coeff)
+            else:
+                out = _moe_dispatch_padded(
+                    x, top_idx.unsqueeze(1), flat_w.unsqueeze(1), self.expand, self.reduce, self.moe_spline_coeff
+                )
+        else:
+            order = flat_idx.argsort()
+            sorted_x = flat_x[order]
+            sorted_y = _moe_dispatch_fallback(
+                sorted_x, load, self.d, self.expand, self.reduce, self.moe_spline_coeff
+            )
+            unsorted = torch.empty_like(sorted_y).index_copy_(0, order, sorted_y)
+            weighted = unsorted * flat_w[:, None]
+            out = weighted.view(n_tok, k, self.d).sum(dim=1) if k > 1 else weighted
+        if c.moe_bias_balance and self.training:
+            ld = load.detach()
+            self._last_load = ld if self._last_load is None else (self._last_load + ld)
+        balance = (
+            scores.softmax(-1).mean(0) * (c.moe_experts * load.float() / max(1, flat_idx.numel()))
+        ).sum()
+        return out.view_as(z), balance
+
+    def _ffn(self, zn: torch.Tensor, doc_id: torch.Tensor):
+        if self.use_dense:
+            out = self.ffn(zn, doc_id)
+            return out, zn.new_zeros((), dtype=torch.float32)
+        out = self.shared_ffn(zn, doc_id) if self.shared_ffn is not None else 0.0
+        if self.shared_gate is not None:
+            out = out * (2.0 * torch.sigmoid(self.shared_gate(zn)))
+        extra, bal = self._route_moe(zn)
+        return out + extra, bal
+
+
+class FaroLM(PreTrainedModel):
+    config_class = FaroConfig
+    _supports_sdpa = True
+
+    def __init__(self, config: FaroConfig):
+        super().__init__(config)
+        c, d = config, config.hidden_size
+        self.tokens = nn.Embedding(c.vocab_size, d)
+        self.lag = nn.Parameter(torch.zeros(d))
+        self.lag2 = nn.Parameter(torch.zeros(d)) if c.lag2 else None
+        self.layers = nn.ModuleList(FaroBlock(c, i) for i in range(c.num_hidden_layers))
+        for layer in self.layers:
+            layer.config_ref = c
+        self.head = nn.Linear(d, c.vocab_size, bias=False)
+
+        if c.attn_res == "delta_block":
+            self.depth_a = nn.ModuleList(DepthMix(d, c.depth_route_dim) for _ in range(c.num_hidden_layers))
+            self.depth_f = nn.ModuleList(DepthMix(d, c.depth_route_dim) for _ in range(c.num_hidden_layers))
+            self.depth_out = DepthMix(d, c.depth_route_dim)
+        else:
+            self.depth_a = self.depth_f = self.depth_out = None
+        if c.esc_mix:
+            self.mix_a = nn.Parameter(torch.zeros(c.num_hidden_layers, d))
+            self.mix_f = nn.Parameter(torch.zeros(c.num_hidden_layers, d))
+        else:
+            self.mix_a = self.mix_f = None
+
+        if c.unet_skips:
+            n_skips = c.num_hidden_layers // 2
+            self.unet_scales = nn.Parameter(
+                torch.zeros(n_skips, d) if c.unet_per_channel else torch.zeros(n_skips)
+            )
+        else:
+            self.unet_scales = None
+
+        if c.rosa_layer0:
+            self.rosa_scale = nn.Parameter(torch.zeros(d))
+            self.rosa_gate = nn.Linear(d, 1, bias=False)
+        if c.rosa_mid_canon:
+            self.rosa_mid_scale = nn.Parameter(torch.zeros(d))
+            self.rosa_mid_gate = nn.Linear(d, 1, bias=False)
+
+        # Pointer + output branch router
+        ph = c.pointer_heads
+        assert c.pointer % ph == 0
+        self.ptr_heads = ph
+        self.ptr_head_dim = c.pointer // ph
+        self.pointer = nn.Linear(d, 3 * c.pointer, bias=False)
+        if c.pointer_multilayer:
+            assert ph == 4, "pointer_multilayer expects pointer_heads=4"
+            self.pointer_mid = nn.Linear(d, 3 * (2 * self.ptr_head_dim), bias=False)
+        else:
+            self.pointer_mid = None
+        self.n_suf_branches = 6 if c.canon_suffix_branch else 5
+        n_branches = 1 + ph + self.n_suf_branches
+        self.n_branches = n_branches
+        self.gate = nn.Linear(d, n_branches, bias=False)
+        self.n_stats = 14 if c.suffix_discount_v5 else 6
+        self.suf_v4_gate = nn.Linear(self.n_stats, n_branches, bias=False)
+        self.ptr_log_temp = nn.Parameter(torch.zeros(ph, dtype=torch.float32))
+        self.ptr_dist_bias = nn.Parameter(torch.zeros(ph, c.pointer_dist_buckets, dtype=torch.float32))
+        self.ptr_freq_scale = nn.Parameter(torch.zeros(ph, dtype=torch.float32))
+        self.ptr_lex_bias_h = nn.Parameter(torch.zeros(ph, 3, dtype=torch.float32))
+        self.suf56_log_w = nn.Parameter(torch.tensor([2.0, 4.0, 0.0], dtype=torch.float32))
+        self.suf_discount_raw = nn.Parameter(torch.full((4,), -1.0, dtype=torch.float32)) if c.suffix_discount_v5 else None
+        init_dec = math.log(math.expm1(max(1e-6, c.suffix_recency_decay)))
+        self.suf_recency = nn.Parameter(torch.full((self.n_suf_branches,), init_dec, dtype=torch.float32))
+        self.suf_canon_log_w = nn.Parameter(torch.tensor([0.0, 2.0, 4.0], dtype=torch.float32)) if c.canon_suffix_branch else None
+
+        # Shared lexical tables + OSR/MF/context/PLE reader
+        self.ple_layers = ()
+        self.lex_v4_mods = ()
+        self.ple_split = bool(c.ple_separate and c.uni_dim > 0)
+        if c.lex_tables > 0:
+            self.lex_v4_mods = _primes_below(c.lex_buckets, c.lex_tables)
+            self.lex_embs = nn.ModuleList(nn.Embedding(m, c.lex_dim) for m in self.lex_v4_mods)
+            in_dim_h = c.lex_tables * c.lex_dim
+            in_dim_u = c.uni_dim
+            self.in_dim_h = in_dim_h
+            self.in_dim_u = in_dim_u
+            self.lex_gates = nn.Linear(d, c.lex_tables, bias=False)
+            if c.ple_mf:
+                self.ple_mf_q = nn.ModuleList(nn.Linear(d, c.ple_mf_dim, bias=False) for _ in range(c.lex_tables))
+                self.ple_mf_k = nn.ModuleList(nn.Linear(c.lex_dim, c.ple_mf_dim, bias=False) for _ in range(c.lex_tables))
+                self.ple_mf_tau = nn.Parameter(torch.full((c.lex_tables,), 0.1))
+                self.ple_mf_bias = nn.Parameter(torch.zeros(c.lex_tables))
+            else:
+                self.ple_mf_q = None
+            if c.ple_ctx_gate:
+                self.ple_ctx_down = nn.Linear(d, c.ple_ctx_rank, bias=False)
+                self.ple_ctx_up = nn.Linear(c.ple_ctx_rank, 2 * (in_dim_h + in_dim_u), bias=False)
+            else:
+                self.ple_ctx_up = None
+            if c.uni_dim > 0:
+                self.uni_emb = nn.Embedding(c.vocab_size, c.uni_dim)
+            else:
+                self.uni_emb = None
+            if c.ple_conv:
+                self.ple_conv_h = CausalCanonConv(in_dim_h)
+                self.ple_conv_u = CausalCanonConv(in_dim_u) if in_dim_u > 0 else None
+            else:
+                self.ple_conv_h = None
+                self.ple_conv_u = None
+            if c.ple_input:
+                self.ple_in_h = nn.Linear(in_dim_h, d, bias=False)
+                self.ple_in_u = nn.Linear(in_dim_u, d, bias=False) if in_dim_u > 0 else None
+                self.ple_in_gate = nn.Linear(d, 2 if self.ple_split else 1, bias=False)
+            else:
+                self.ple_in_h = None
+                self.ple_in_u = None
+                self.ple_in_gate = None
+            self.ple_layers = _ple_layer_indices(c.num_hidden_layers, c.ple_sites)
+            self._ple_pos = {layer: pos for pos, layer in enumerate(self.ple_layers)}
+            n_sites = len(self.ple_layers)
+            self.ple_rank_h = min(c.ple_rank_h, in_dim_h)
+            self.ple_rank_u = min(c.ple_rank_u, in_dim_u) if in_dim_u > 0 else 0
+            self.ple_down_h = nn.Linear(in_dim_h, self.ple_rank_h, bias=False)
+            self.ple_gate_h = nn.ModuleList(nn.Linear(d, self.ple_rank_h, bias=False) for _ in range(n_sites))
+            self.ple_up_h = nn.ModuleList(nn.Linear(self.ple_rank_h, d, bias=False) for _ in range(n_sites))
+            if self.ple_split:
+                self.ple_down_u = nn.Linear(in_dim_u, self.ple_rank_u, bias=False)
+                self.ple_gate_u = nn.ModuleList(nn.Linear(d, self.ple_rank_u, bias=False) for _ in range(n_sites))
+                self.ple_up_u = nn.ModuleList(nn.Linear(self.ple_rank_u, d, bias=False) for _ in range(n_sites))
+                self.ple_log_scale = nn.Parameter(torch.zeros(n_sites, 2))
+            else:
+                self.ple_down_u = None
+                self.ple_log_scale = nn.Parameter(torch.zeros(n_sites))
+            # Persistent deterministic tokenizer tables (populated from tokenizer.json before training)
+            self.register_buffer("canon_table", torch.arange(c.vocab_size, dtype=torch.long), persistent=True)
+            self.register_buffer("suffix_table", torch.arange(c.vocab_size, dtype=torch.long), persistent=True)
+            self.register_buffer("prefix_table", torch.arange(c.vocab_size, dtype=torch.long), persistent=True)
+        else:
+            self.lex_embs = None
+            self.ple_mf_q = None
+            self.ple_down_h = None
+
+        if c.logit_calib:
+            self.calib_a = nn.Parameter(torch.zeros(()))
+            self.calib_b = nn.Parameter(torch.zeros(()))
+        else:
+            self.calib_a = None
+            self.calib_b = None
+
+        max_len = c.max_position_embeddings
+        pos = torch.arange(max_len, dtype=torch.float32)
+        rope_dim = c.rope_dim
+        half = rope_dim // 2
+        phase = pos[:, None] * (10000.0 ** (-torch.arange(half, dtype=torch.float32) / half))
+        self.register_buffer("cos", phase.cos()[None, None], persistent=False)
+        self.register_buffer("sin", phase.sin()[None, None], persistent=False)
+        self.register_buffer("tri", torch.ones(max_len, max_len, dtype=torch.bool).tril(), persistent=False)
+        dist_m = (pos[:, None] - pos[None, :]).clamp_min(0.0)
+        self.register_buffer("log_dist_mat", torch.log1p(dist_m), persistent=False)
+        nb = c.pointer_dist_buckets
+        dist_l = dist_m.long()
+        exact = min(8, nb)
+        if nb <= exact:
+            buckets = dist_l.clamp(max=nb - 1)
+        else:
+            max_d = max(exact + 1, max_len - 1)
+            ratio = torch.log(dist_l.clamp_min(exact).float() / float(exact)) / math.log(float(max_d) / float(exact))
+            far = exact + (ratio * (nb - exact - 1)).long()
+            buckets = torch.where(dist_l < exact, dist_l, far.clamp(max=nb - 1))
+        self.register_buffer("dist_buckets", buckets, persistent=False)
+        init_b = [0.0] + [-2.0] * ph + [-3.2, -2.6, -2.2, -1.8, -1.8]
+        if c.canon_suffix_branch:
+            init_b.append(-2.8)
+        self.register_buffer("router_bias_init", torch.tensor(init_b, dtype=torch.float32), persistent=False)
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        c = self.config
+        res_std = 0.02 / math.sqrt(2 * c.num_hidden_layers)
+        for m in self.modules():
+            if isinstance(m, (nn.Linear, nn.Embedding)):
+                nn.init.normal_(m.weight, 0.0, 0.02)
+        nn.init.normal_(self.head.weight, 0.0, 0.007)
+        nn.init.zeros_(self.gate.weight)
+        nn.init.zeros_(self.suf_v4_gate.weight)
+        nn.init.zeros_(self.ptr_log_temp)
+        nn.init.zeros_(self.ptr_dist_bias)
+        nn.init.zeros_(self.ptr_freq_scale)
+        nn.init.zeros_(self.ptr_lex_bias_h)
+        with torch.no_grad():
+            self.suf56_log_w.copy_(torch.tensor([2.0, 4.0, 0.0]))
+            if self.suf_canon_log_w is not None:
+                self.suf_canon_log_w.copy_(torch.tensor([0.0, 2.0, 4.0]))
+        if c.rosa_layer0:
+            nn.init.zeros_(self.rosa_scale)
+            nn.init.zeros_(self.rosa_gate.weight)
+        if c.rosa_mid_canon:
+            nn.init.zeros_(self.rosa_mid_scale)
+            nn.init.zeros_(self.rosa_mid_gate.weight)
+        if getattr(self, "lex_embs", None) is not None:
+            for tbl in self.lex_embs:
+                nn.init.normal_(tbl.weight, 0.0, 0.01)
+            if self.uni_emb is not None:
+                nn.init.normal_(self.uni_emb.weight, 0.0, 0.02)
+            nn.init.zeros_(self.lex_gates.weight)
+            if self.ple_mf_q is not None:
+                with torch.no_grad():
+                    self.ple_mf_tau.fill_(0.1)
+                nn.init.zeros_(self.ple_mf_bias)
+            for conv in (self.ple_conv_h, getattr(self, "ple_conv_u", None)):
+                if conv is not None:
+                    nn.init.zeros_(conv.weight)
+            if self.ple_in_gate is not None:
+                nn.init.zeros_(self.ple_in_gate.weight)
+            if getattr(self, "ple_gate_h", None) is not None:
+                for gm, um in zip(self.ple_gate_h, self.ple_up_h):
+                    nn.init.zeros_(gm.weight)
+                    nn.init.normal_(um.weight, 0.0, res_std)
+                if self.ple_split:
+                    for gm, um in zip(self.ple_gate_u, self.ple_up_u):
+                        nn.init.zeros_(gm.weight)
+                        nn.init.normal_(um.weight, 0.0, res_std)
+            if getattr(self, "ple_log_scale", None) is not None:
+                nn.init.zeros_(self.ple_log_scale)
+        if self.unet_scales is not None:
+            nn.init.zeros_(self.unet_scales)
+        if c.logit_calib:
+            nn.init.zeros_(self.calib_a)
+            nn.init.zeros_(self.calib_b)
+        nn.init.zeros_(self.lag)
+        if self.lag2 is not None:
+            nn.init.zeros_(self.lag2)
+        if c.attn_res == "delta_block":
+            for mix in list(self.depth_a) + list(self.depth_f) + [self.depth_out]:
+                nn.init.zeros_(mix.q)
+                nn.init.ones_(mix.norm_gain)
+            if self.mix_a is not None:
+                nn.init.zeros_(self.mix_a)
+                nn.init.zeros_(self.mix_f)
+        for layer in self.layers:
+            nn.init.normal_(layer.proj.weight, 0.0, res_std)
+            if layer.ffn is not None:
+                nn.init.normal_(layer.ffn.down.weight, 0.0, res_std)
+            if layer.shared_ffn is not None:
+                nn.init.normal_(layer.shared_ffn.down.weight, 0.0, res_std)
+            if layer.shared_gate is not None:
+                nn.init.zeros_(layer.shared_gate.weight)
+            if layer.router is not None:
+                nn.init.normal_(layer.router.weight, 0.0, 0.02)
+                for m in layer.reduce:
+                    nn.init.normal_(m.weight, 0.0, res_std)
+
+    @torch.no_grad()
+    def update_router_biases(self, gamma: float = 0.005):
+        for layer in self.layers:
+            if layer.router is not None and self.config.moe_bias_balance:
+                if gamma > 0.0 and layer._last_load is not None:
+                    load = layer._last_load.float()
+                    expected = load.mean()
+                    layer.router_bias.add_(gamma * torch.sign(expected - load))
+                layer._last_load = None
+
+    def _causal_suffix_masks(self, ids, allowed):
+        b, t = ids.shape
+        strict_prev = allowed & self.tri[:t, :t].tril(diagonal=-1)
+        eq0 = (ids[:, :, None] == ids[:, None, :]) & strict_prev
+        m1 = eq0
+
+        def shift_diag(m):
+            out = torch.zeros_like(m)
+            if t > 1:
+                out[:, 1:, 1:] = m[:, :-1, :-1]
+            return out
+
+        same_prev_doc = strict_prev & shift_diag(allowed)
+        m2 = m1 & shift_diag(eq0) & same_prev_doc
+        m3 = m2 & shift_diag(m2) & same_prev_doc
+        m4 = m3 & shift_diag(m3) & same_prev_doc
+        m5 = m4 & shift_diag(m4) & same_prev_doc
+        m6 = m5 & shift_diag(m5) & same_prev_doc
+        m_skip = m1 & shift_diag(shift_diag(eq0)) & same_prev_doc & shift_diag(same_prev_doc)
+        cont_toks = F.pad(ids[:, 1:], (0, 1), value=0)
+        return eq0, same_prev_doc, m1, m2, m3, m4, m5, m6, m_skip, cont_toks
+
+    def _local_context(self, ids):
+        eos = self.config.eos_token_id
+        w = rms_norm(self.tokens(ids)).detach()
+        t = w.size(1)
+        prev1 = F.pad(ids[:, :-1], (1, 0), value=eos)
+        prev2 = F.pad(prev1[:, :-1], (1, 0), value=eos)
+        p1 = torch.zeros_like(w)
+        p2 = torch.zeros_like(w)
+        if t > 1:
+            p1[:, 1:] = w[:, :-1]
+        if t > 2:
+            p2[:, 2:] = w[:, :-2]
+        valid1 = ((ids != eos) & (prev1 != eos)).unsqueeze(-1).to(w.dtype)
+        valid2 = ((ids != eos) & (prev1 != eos) & (prev2 != eos)).unsqueeze(-1).to(w.dtype)
+        return (w + (1.0 / math.sqrt(2.0)) * p1 * valid1 + 0.5 * p2 * valid2) / math.sqrt(3.0)
+
+    def _lexical_features(self, ids):
+        c = self.config
+        eos = c.eos_token_id
+        prev1 = F.pad(ids[:, :-1], (1, 0), value=eos).masked_fill(ids == eos, eos)
+        prev2 = F.pad(prev1[:, :-1], (1, 0), value=eos).masked_fill((ids == eos) | (prev1 == eos), eos)
+        cid = self.canon_table[ids]
+        cprev1 = F.pad(cid[:, :-1], (1, 0), value=eos).masked_fill(ids == eos, eos)
+        cprev2 = F.pad(cprev1[:, :-1], (1, 0), value=eos).masked_fill((ids == eos) | (prev1 == eos), eos)
+        cprev3 = F.pad(cprev2[:, :-1], (1, 0), value=eos).masked_fill(
+            (ids == eos) | (prev1 == eos) | (prev2 == eos), eos
+        )
+        suf_id = self.suffix_table[ids]
+        pref_id = self.prefix_table[ids]
+        mods = self.lex_v4_mods
+        all_idxs = [
+            (prev1 * 40503 + ids) % mods[0],                                              # 0: raw bigram
+            (cid * 32771 + cprev1) % mods[1],                                             # 1: canon bigram
+            (cprev2 * 68917 + cprev1 * 31337 + cid) % mods[min(2, len(mods) - 1)],        # 2: canon trigram
+            (cprev3 * 131071 + cprev2 * 68917 + cprev1 * 31337 + cid) % mods[min(3, len(mods) - 1)],  # 3: canon 4g
+            (cprev2 * 92821 + cid) % mods[min(4, len(mods) - 1)],                          # 4: canon skip-bigram
+            (cprev1 * 65599 + suf_id) % mods[min(5, len(mods) - 1)],                       # 5: morph suffix bigram
+            (prev2 * 104729 + prev1 * 40503 + ids) % mods[min(6, len(mods) - 1)],          # 6: raw trigram
+            (cprev1 * 92821 + pref_id * 31337 + suf_id) % mods[min(7, len(mods) - 1)],     # 7: morph pref+suf
+        ]
+        return all_idxs[: c.lex_tables], cid
+
+    def _read_lexical(self, ids, x):
+        c = self.config
+        eos = c.eos_token_id
+        t = ids.size(1)
+        doc = (ids == eos).cumsum(-1)
+        idxs, cid = self._lexical_features(ids)
+        ctx = self._local_context(ids)
+
+        rows = []
+        for j, (tbl, ix) in enumerate(zip(self.lex_embs, idxs)):
+            row = rms_norm(tbl(ix))
+            if self.ple_mf_q is not None:
+                q = rms_norm(self.ple_mf_q[j](ctx))
+                k = rms_norm(self.ple_mf_k[j](row))
+                cos = (q * k.to(q.dtype)).sum(-1) / float(c.ple_mf_dim)
+                gate = 2.0 * torch.sigmoid(self.ple_mf_tau[j].float() * cos.float() + self.ple_mf_bias[j].float())
+                row = row * gate.to(row.dtype).unsqueeze(-1)
+            rows.append(row)
+        H = torch.cat(rows, dim=-1)  # [B,T,K*lex_dim]
+
+        U = None
+        if self.uni_emb is not None:
+            U = rms_norm(self.uni_emb(ids))
+        pre_h = post_h = pre_u = post_u = None
+        if self.ple_ctx_up is not None:
+            g = 2.0 * torch.sigmoid(self.ple_ctx_up(self.ple_ctx_down(ctx)).float())
+            d_h, d_u = self.in_dim_h, self.in_dim_u
+            pre_h = g[..., :d_h]
+            post_h = g[..., d_h : 2 * d_h]
+            if U is not None:
+                pre_u = g[..., 2 * d_h : 2 * d_h + d_u]
+                post_u = g[..., 2 * d_h + d_u :]
+        if pre_h is not None:
+            H = H * pre_h.to(H.dtype)
+        if self.ple_conv_h is not None:
+            H = H + F.silu(self.ple_conv_h(rms_norm(H), doc))
+        if post_h is not None:
+            H = H * post_h.to(H.dtype)
+        if U is not None:
+            if pre_u is not None:
+                U = U * pre_u.to(U.dtype)
+            if self.ple_conv_u is not None:
+                U = U + F.silu(self.ple_conv_u(rms_norm(U), doc))
+            if post_u is not None:
+                U = U * post_u.to(U.dtype)
+
+        # Per-table hidden gates at the input injection (cheap; same idea as lex_v4_gates).
+        if self.lex_gates is not None and self.config.ple_input:
+            g_tab = torch.sigmoid(self.lex_gates(x) - 1.5)  # [B,T,K]
+            H_in = (H.view(ids.size(0), t, c.lex_tables, c.lex_dim) * g_tab.unsqueeze(-1)).reshape(ids.size(0), t, -1)
+        else:
+            H_in = H
+        if self.ple_in_h is not None:
+            g_in = 2.0 * torch.sigmoid(self.ple_in_gate(x).float())
+            if self.ple_in_gate.out_features == 1:
+                inj = self.ple_in_h(H_in)
+                if U is not None and self.ple_in_u is not None:
+                    inj = inj + self.ple_in_u(U)
+                inj = g_in[..., 0:1].to(inj.dtype) * inj
+            else:
+                inj = g_in[..., 0:1].to(H_in.dtype) * self.ple_in_h(H_in)
+                if U is not None and self.ple_in_u is not None:
+                    inj = inj + g_in[..., 1:2].to(U.dtype) * self.ple_in_u(U)
+            x = x + inj.float()
+
+        u_h = rms_norm(self.ple_down_h(H)) if self.ple_down_h is not None else None
+        u_u = rms_norm(self.ple_down_u(U)) if self.ple_down_u is not None and U is not None else None
+        return x, u_h, u_u, cid, doc
+
+    def _ple_residual(self, h, u_h, u_u, layer_idx):
+        pos = self._ple_pos[layer_idx]
+        hn = rms_norm(h)
+        gh = torch.sigmoid(self.ple_gate_h[pos](hn).float() - 2.0)
+        yh = self.ple_up_h[pos]((u_h * gh.to(u_h.dtype)).to(self.ple_up_h[pos].weight.dtype))
+        if self.ple_split:
+            out = yh * torch.exp(self.ple_log_scale[pos, 0].float().clamp(-3.0, 1.5)).to(yh.dtype)
+            if u_u is not None:
+                gu = torch.sigmoid(self.ple_gate_u[pos](hn).float() - 2.0)
+                yu = self.ple_up_u[pos]((u_u * gu.to(u_u.dtype)).to(self.ple_up_u[pos].weight.dtype))
+                out = out + yu * torch.exp(self.ple_log_scale[pos, 1].float().clamp(-3.0, 1.5)).to(yu.dtype)
+            return out
+        return yh * torch.exp(self.ple_log_scale[pos].float().clamp(-3.0, 1.5)).to(yh.dtype)
+
+    def _rosa_layer0_inject(self, ids, x, m2, m3, m4, m5, m6, cont_toks):
+        t = ids.size(1)
+        pos_idx = torch.arange(1, t + 1, device=ids.device, dtype=torch.long)[None, None, :]
+        stride = t + 2
+        prio = (
+            m6.long() * (5 * stride + pos_idx)
+            + m5.long() * (4 * stride + pos_idx)
+            + m4.long() * (3 * stride + pos_idx)
+            + m3.long() * (2 * stride + pos_idx)
+            + m2.long() * pos_idx
+        )
+        best_val, best_j = prio.max(dim=-1)
+        has_rosa = (best_val > 0).unsqueeze(-1).to(x.dtype)
+        pred_tok = cont_toks.gather(-1, best_j)
+        rosa_emb = rms_norm(self.tokens(pred_tok))
+        gate = torch.sigmoid(self.rosa_gate(x) - 1.5).to(x.dtype)
+        return x + (self.rosa_scale.to(x.dtype) * gate * has_rosa) * rosa_emb
+
+    def _rosa_mid_canon_inject(self, h, cid, allowed, m3, m4):
+        t = cid.size(1)
+        with torch.no_grad():
+            strict_prev = allowed & self.tri[:t, :t].tril(diagonal=-1)
+            cm1 = (cid[:, :, None] == cid[:, None, :]) & strict_prev
+
+            def shift_d(m):
+                out = torch.zeros_like(m)
+                if t > 1:
+                    out[:, 1:, 1:] = m[:, :-1, :-1]
+                return out
+
+            same_prev_doc = strict_prev & shift_d(allowed)
+            cm2 = cm1 & shift_d(cm1) & same_prev_doc
+            cm3 = cm2 & shift_d(cm2) & same_prev_doc
+            cm4 = cm3 & shift_d(cm3) & same_prev_doc
+            pos_idx = torch.arange(1, t + 1, device=cid.device, dtype=torch.long)[None, None, :]
+            stride = t + 2
+            prio = (
+                m4.long() * (4 * stride + pos_idx)
+                + cm4.long() * (3 * stride + pos_idx)
+                + m3.long() * (2 * stride + pos_idx)
+                + cm3.long() * (stride + pos_idx)
+                + cm2.long() * pos_idx
+            )
+            best_val, best_j = prio.max(dim=-1)
+            has_mid = (best_val > 0).unsqueeze(-1).to(h.dtype)
+        h_cont = F.pad(h[:, 1:, :], (0, 0, 0, 1))
+        idx_exp = best_j.unsqueeze(-1).expand(-1, -1, h.size(-1))
+        gathered = rms_norm(h_cont.gather(1, idx_exp))
+        gate = torch.sigmoid(self.rosa_mid_gate(rms_norm(h)) - 2.0).to(h.dtype)
+        return h + (self.rosa_mid_scale.to(h.dtype) * gate * has_mid) * gathered
+
+    def _suffix_branches(self, ids, cid, allowed, precomp):
+        c = self.config
+        eq0, same_prev_doc, m1, m2, m3, m4, m5, m6, m_skip, cont_toks = precomp
+        t = ids.size(1)
+        pos = torch.arange(t, device=ids.device, dtype=torch.float32)
+        dist = (pos[:, None] - pos[None, :]).clamp_min(0.0) / float(max(1, c.max_position_embeddings))
+        decays = F.softplus(self.suf_recency.float())
+
+        div_list: list[torch.Tensor] = []
+        ent_list: list[torch.Tensor] = []
+        raw_masks: list[torch.Tensor] = []
+        if c.suffix_discount_v5 and self.suf_discount_raw is not None:
+            discounts = torch.sigmoid(self.suf_discount_raw.float())
+            for idx_k, (mk, mk1) in enumerate(((m1, m2), (m2, m3), (m3, m4), (m4, m5))):
+                with torch.no_grad():
+                    ordinal = 1 + mk1.sum(dim=-1)
+                    first_j = F.pad(ordinal[:, 1:] == 1, (0, 1), value=False)
+                    ord_j = F.pad(ordinal[:, 1:], (0, 1), value=1).float()
+                    cnt_k = mk.float().sum(dim=-1)
+                    uniq_k = (mk & first_j[:, None, :]).float().sum(dim=-1)
+                    div_k = uniq_k / cnt_k.clamp_min(1.0)
+                    om1 = (ord_j - 1.0).clamp_min(1.0)
+                    inc_j = ord_j * torch.log(ord_j.clamp_min(1.0)) - (ord_j - 1.0) * torch.log(om1)
+                    sum_clogc = (mk.float() * inc_j[:, None, :]).sum(dim=-1)
+                    h_k = (torch.log(cnt_k.clamp_min(1.0)) - sum_clogc / cnt_k.clamp_min(1.0)).clamp_min(0.0)
+                    div_list.append(div_k)
+                    ent_list.append(h_k)
+                raw_masks.append(mk.float() * (1.0 - discounts[idx_k] * first_j[:, None, :].float()))
+        else:
+            raw_masks = [m1.float(), m2.float(), m3.float(), m4.float()]
+
+        ow = F.softplus(self.suf56_log_w.float())
+        m56 = ow[0] * (m5 & ~m6).float() + ow[1] * m6.float() + ow[2] * (m_skip & ~m3).float()
+        raw_masks.append(m56)
+
+        if c.canon_suffix_branch:
+            strict_prev = allowed & self.tri[:t, :t].tril(diagonal=-1)
+            ceq0 = (cid[:, :, None] == cid[:, None, :]) & strict_prev
+
+            def shift_d(m):
+                out = torch.zeros_like(m)
+                if t > 1:
+                    out[:, 1:, 1:] = m[:, :-1, :-1]
+                return out
+
+            same_doc_c = strict_prev & shift_d(allowed)
+            cm2 = ceq0 & shift_d(ceq0) & same_doc_c
+            cm3 = cm2 & shift_d(ceq0 & shift_d(ceq0)) & same_doc_c
+            cm1 = ceq0 & ~m1
+            cm2 = cm2 & ~m2
+            cm3 = cm3 & ~m3
+            cw = F.softplus(self.suf_canon_log_w.float()).clamp(-4.0, 12.0)
+            canon_mask = cw[0] * cm1.float() + cw[1] * cm2.float() + cw[2] * cm3.float()
+            raw_masks.append(canon_mask)
+
+        weights_list: list[torch.Tensor] = []
+        has_match_list: list[torch.Tensor] = []
+        for idx_k, wk in enumerate(raw_masks):
+            wk = wk * torch.exp(-decays[idx_k] * dist)[None, :, :]
+            denom = wk.sum(dim=-1, keepdim=True)
+            has_k = denom.squeeze(-1) > 0.0
+            wk = torch.where(denom > 0.0, wk / denom.clamp_min(1e-12), torch.zeros_like(wk))
+            weights_list.append(wk)
+            has_match_list.append(has_k)
+
+        with torch.no_grad():
+            c1 = torch.log1p(m1.float().sum(dim=-1))
+            c2 = torch.log1p(m2.float().sum(dim=-1))
+            c3 = torch.log1p(m3.float().sum(dim=-1))
+            c4 = torch.log1p(m4.float().sum(dim=-1))
+            c56 = torch.log1p((m5 | m6 | m_skip).float().sum(dim=-1))
+            max_ord = (
+                m1.any(-1).float() + m2.any(-1).float() + m3.any(-1).float()
+                + m4.any(-1).float() + m5.any(-1).float() + m6.any(-1).float()
+            ) / 6.0
+            feats_seq = [c1, c2, c3, c4, c56, max_ord]
+            if c.suffix_discount_v5:
+                feats_seq.extend(div_list)
+                feats_seq.extend(ent_list)
+            v4_feats = torch.stack(feats_seq, dim=-1)
+        return weights_list, has_match_list, v4_feats, cont_toks
+
+    def distributions(self, ids, aux=False):
+        c = self.config
+        b, t = ids.shape
+        eos = c.eos_token_id
+        doc = (ids == eos).cumsum(-1)
+        allowed = (doc[:, :, None] == doc[:, None, :]) & self.tri[:t, :t]
+        precomp = self._causal_suffix_masks(ids, allowed)
+        _, _, m1, m2, m3, m4, m5, m6, m_skip, cont_toks = precomp
+
+        x = rms_norm(self.tokens(ids))
+        prev_x = F.pad(x[:, :-1], (0, 0, 1, 0))
+        x = x + self.lag.to(x.dtype) * prev_x * (ids != eos).unsqueeze(-1)
+        if self.lag2 is not None and t >= 2:
+            prev1_id = F.pad(ids[:, :-1], (1, 0), value=eos)
+            prev2_x = F.pad(x[:, :-2], (0, 0, 2, 0))
+            valid2 = (ids != eos) & (prev1_id != eos)
+            x = x + self.lag2.to(x.dtype) * prev2_x * valid2.unsqueeze(-1)
+
+        u_h = u_u = cid = None
+        if self.lex_embs is not None:
+            x, u_h, u_u, cid, doc = self._read_lexical(ids, x)
+
+        if self.rosa_scale is not None:
+            x = self._rosa_layer0_inject(ids, x, m2, m3, m4, m5, m6, cont_toks)
+
+        start = x
+        attn_mask = allowed.unsqueeze(1) if c.intra_doc_mask else None
+        cos, sin = self.cos[:, :, :t].to(x.dtype), self.sin[:, :, :t].to(x.dtype)
+
+        balance = x.new_zeros((), dtype=torch.float32)
+        n_moe = 0
+        v0 = None
+        half_l = c.num_hidden_layers // 2
+        enc_skips: list[torch.Tensor] = []
+        x_mid = None
+
+        if c.attn_res == "delta_block":
+            residual = start
+            block_deltas: list[torch.Tensor] = []
+            block_start = start
+            partial_exists = False
+            block_layers = c.attn_res_block_layers
+            for idx_l, layer in enumerate(self.layers):
+                if idx_l >= 1 and u_h is not None and idx_l in self._ple_pos:
+                    pos = self._ple_pos[idx_l]
+                    hn = rms_norm(residual)
+                    gh = torch.sigmoid(self.ple_gate_h[pos](hn).float() - 2.0)
+                    yh = self.ple_up_h[pos]((u_h * gh.to(u_h.dtype)).to(self.ple_up_h[pos].weight.dtype))
+                    if self.ple_split:
+                        ple_out = yh * torch.exp(self.ple_log_scale[pos, 0].float().clamp(-3.0, 1.5)).to(yh.dtype)
+                        if u_u is not None:
+                            gu = torch.sigmoid(self.ple_gate_u[pos](hn).float() - 2.0)
+                            yu = self.ple_up_u[pos]((u_u * gu.to(u_u.dtype)).to(self.ple_up_u[pos].weight.dtype))
+                            ple_out = ple_out + yu * torch.exp(self.ple_log_scale[pos, 1].float().clamp(-3.0, 1.5)).to(yu.dtype)
+                    else:
+                        ple_out = yh * torch.exp(self.ple_log_scale[pos].float().clamp(-3.0, 1.5)).to(yh.dtype)
+                    residual = residual + ple_out.float()
+                if idx_l == half_l:
+                    if c.rosa_mid_canon and cid is not None:
+                        residual = self._rosa_mid_canon_inject(residual, cid, allowed, m3, m4)
+                    if self.pointer_mid is not None:
+                        x_mid = rms_norm(residual)
+                if c.unet_skips and idx_l >= c.num_hidden_layers - half_l:
+                    skip_idx = c.num_hidden_layers - 1 - idx_l
+                    residual = residual + self.unet_scales[skip_idx].to(residual.dtype) * enc_skips[skip_idx]
+
+                sources = list(block_deltas)
+                if partial_exists:
+                    sources.append(residual - block_start)
+                h_a = residual + self.depth_a[idx_l](sources, residual)
+                if self.mix_a is not None:
+                    h_a = h_a + self.mix_a[idx_l].to(h_a.dtype) * start
+                z = rms_norm(h_a)
+                if layer.canon_a is not None:
+                    z = layer.canon_a(z, doc)
+                a_out, v0 = layer._attention(z, cos, sin, v0, attn_mask, doc)
+                residual = residual + a_out.float()
+                partial_exists = True
+
+                sources = list(block_deltas)
+                sources.append(residual - block_start)
+                h_f = residual + self.depth_f[idx_l](sources, residual)
+                if self.mix_f is not None:
+                    h_f = h_f + self.mix_f[idx_l].to(h_f.dtype) * start
+                zn = rms_norm(h_f)
+                if layer.canon_c is not None:
+                    zn = layer.canon_c(zn, doc)
+                f_out, bl = layer._ffn(zn, doc)
+                residual = residual + f_out.float()
+                if layer.router is not None:
+                    balance = balance + bl
+                    n_moe += 1
+                if c.unet_skips and idx_l < half_l:
+                    enc_skips.append(residual)
+                if (idx_l + 1) % block_layers == 0 or idx_l == c.num_hidden_layers - 1:
+                    block_deltas.append(residual - block_start)
+                    block_start = residual
+                    partial_exists = False
+                if len(block_deltas) > 4:
+                    block_deltas = block_deltas[-4:]
+            x = rms_norm(residual + self.depth_out(block_deltas, residual))
+        else:
+            h = start
+            for idx_l, layer in enumerate(self.layers):
+                if idx_l >= 1 and u_h is not None and idx_l in self._ple_pos:
+                    pos = self._ple_pos[idx_l]
+                    hn = rms_norm(h)
+                    gh = torch.sigmoid(self.ple_gate_h[pos](hn).float() - 2.0)
+                    yh = self.ple_up_h[pos]((u_h * gh.to(u_h.dtype)).to(self.ple_up_h[pos].weight.dtype))
+                    if self.ple_split:
+                        ple_out = yh * torch.exp(self.ple_log_scale[pos, 0].float().clamp(-3.0, 1.5)).to(yh.dtype)
+                        if u_u is not None:
+                            gu = torch.sigmoid(self.ple_gate_u[pos](hn).float() - 2.0)
+                            yu = self.ple_up_u[pos]((u_u * gu.to(u_u.dtype)).to(self.ple_up_u[pos].weight.dtype))
+                            ple_out = ple_out + yu * torch.exp(self.ple_log_scale[pos, 1].float().clamp(-3.0, 1.5)).to(yu.dtype)
+                    else:
+                        ple_out = yh * torch.exp(self.ple_log_scale[pos].float().clamp(-3.0, 1.5)).to(yh.dtype)
+                    h = h + ple_out.float()
+                if idx_l == half_l:
+                    if c.rosa_mid_canon and cid is not None:
+                        h = self._rosa_mid_canon_inject(h, cid, allowed, m3, m4)
+                    if self.pointer_mid is not None:
+                        x_mid = rms_norm(h)
+                if c.unet_skips and idx_l >= c.num_hidden_layers - half_l:
+                    skip_idx = c.num_hidden_layers - 1 - idx_l
+                    h = h + self.unet_scales[skip_idx].to(h.dtype) * enc_skips[skip_idx]
+                h_a = h + (self.mix_a[idx_l].to(h.dtype) * start if self.mix_a is not None else 0.0)
+                z = rms_norm(h_a)
+                if layer.canon_a is not None:
+                    z = layer.canon_a(z, doc)
+                a_out, v0 = layer._attention(z, cos, sin, v0, attn_mask, doc)
+                h = h + a_out.float()
+                h_f = h + (self.mix_f[idx_l].to(h.dtype) * start if self.mix_f is not None else 0.0)
+                zn = rms_norm(h_f)
+                if layer.canon_c is not None:
+                    zn = layer.canon_c(zn, doc)
+                f_out, bl = layer._ffn(zn, doc)
+                h = h + f_out.float()
+                if layer.router is not None:
+                    balance = balance + bl
+                    n_moe += 1
+                if c.unet_skips and idx_l < half_l:
+                    enc_skips.append(h)
+            x = rms_norm(h)
+
+        logits = self.head(x).float()
+        if c.logit_calib:
+            logits = logits + F.logsigmoid(self.calib_a * logits + self.calib_b)
+
+        # Pointer (4 heads, optionally multilayer) + adaptive suffix mixture
+        w_list, has_list, v4_feats, cont_toks = self._suffix_branches(ids, cid if cid is not None else ids, allowed, precomp)
+        ph = self.ptr_heads
+        pd = self.ptr_head_dim
+        pq, pbefore, pcurr = self.pointer(x).chunk(3, -1)
+        non_eos = (ids != eos).unsqueeze(-1).to(pcurr.dtype)
+        pkey = pcurr + F.pad(pbefore[:, :-1], (0, 0, 1, 0)) * non_eos
+        pq_h = pq.view(b, t, ph, pd).transpose(1, 2)
+        pk_h = pkey.view(b, t, ph, pd).transpose(1, 2)
+        if self.pointer_mid is not None and x_mid is not None:
+            pq_m, pb_m, pc_m = self.pointer_mid(x_mid).chunk(3, -1)
+            pk_m = pc_m + F.pad(pb_m[:, :-1], (0, 0, 1, 0)) * non_eos
+            pq_mh = pq_m.view(b, t, 2, pd).transpose(1, 2)
+            pk_mh = pk_m.view(b, t, 2, pd).transpose(1, 2)
+            pq_h = torch.cat((pq_h[:, 0:2], pq_mh[:, 0:1], pq_h[:, 3:4]), dim=1)
+            pk_h = torch.cat((pk_h[:, 0:2], pk_mh[:, 0:1], pk_mh[:, 1:2]), dim=1)
+        temps = (c.pointer_scale / math.sqrt(pd)) * torch.exp(self.ptr_log_temp.float().clamp(-2.0, 2.0))
+        sc_all = (rms_norm(pq_h) @ rms_norm(pk_h).mT).float() * temps[None, :, None, None]
+        sc_all = sc_all + self.ptr_dist_bias[:, self.dist_buckets[:t, :t]].float().unsqueeze(0)
+        same_tok_causal = (ids[:, :, None] == ids[:, None, :]) & allowed
+        tok_freq = torch.log1p(same_tok_causal.sum(dim=-1).float())
+        if c.pointer_freq_bias:
+            sc_all = sc_all + self.ptr_freq_scale.float()[None, :, None, None] * tok_freq[:, None, None, :]
+        m1_s = F.pad(m1[:, :, :-1], (1, 0), value=False) & allowed
+        m2_s = F.pad(m2[:, :, :-1], (1, 0), value=False) & allowed
+        m3_s = F.pad(m3[:, :, :-1], (1, 0), value=False) & allowed
+        if c.pointer_lex_bias:
+            lb = self.ptr_lex_bias_h.float()
+            sc_all = (
+                sc_all
+                + lb[:, 0][None, :, None, None] * m1_s[:, None].float()
+                + lb[:, 1][None, :, None, None] * m2_s[:, None].float()
+                + lb[:, 2][None, :, None, None] * m3_s[:, None].float()
+            )
+        sc_all = sc_all.masked_fill(~allowed.unsqueeze(1), float("-inf"))
+        copy_list = []
+        null_list = []
+        for hi in range(ph):
+            sc = sc_all[:, hi]
+            if c.pointer_null_key:
+                null_col = torch.zeros((b, t, 1), device=sc.device, dtype=torch.float32)
+                fc = torch.cat([sc, null_col], dim=-1).softmax(-1)
+                copy_list.append(fc[..., :-1])
+                null_list.append(fc[..., -1])
+            else:
+                copy_list.append(sc.softmax(-1))
+                null_list.append(None)
+
+        r_logits = self.gate(x).float() + self.router_bias_init
+        r_logits = r_logits + self.suf_v4_gate(v4_feats.to(self.suf_v4_gate.weight.dtype)).float()
+        no_mask = torch.zeros((b, t), device=ids.device, dtype=torch.bool)
+        branch_mask = torch.stack([no_mask] * (1 + ph) + [~hk for hk in has_list], dim=-1)
+        r_logits = r_logits.masked_fill(branch_mask, float("-inf"))
+        mix_probs = r_logits.softmax(dim=-1)
+        suffix_pkg = (w_list, cont_toks)
+        if aux:
+            return logits, copy_list, mix_probs, null_list, suffix_pkg, balance / max(1, n_moe)
+        return logits, copy_list, mix_probs, null_list, suffix_pkg
+
+    def objective(self, ids, y, row_weights=None, global_rw_norm=False, z_loss_scale=1.0):
+        logits, copy_list, mix_probs, null_list, suffix_pkg, balance = self.distributions(ids, aux=True)
+        w_list, cont_toks = suffix_pkg
+        log_z = logits.logsumexp(-1)
+        ce = log_z - logits.gather(-1, y.unsqueeze(-1)).squeeze(-1)
+        id_eq = ids[:, None, :] == y[:, :, None]
+        cont_eq = cont_toks[:, None, :] == y[:, :, None]
+
+        w_gen = mix_probs[..., 0]
+        p_non_gen = torch.zeros_like(w_gen)
+        for hi, (cpy, nm) in enumerate(zip(copy_list, null_list)):
+            w_h = mix_probs[..., 1 + hi]
+            if nm is not None:
+                w_gen = w_gen + w_h * nm
+            p_non_gen = p_non_gen + w_h * (cpy * id_eq).sum(-1)
+        suf_off = 1 + self.ptr_heads
+        for idx_k, wk in enumerate(w_list):
+            p_non_gen = p_non_gen + mix_probs[..., suf_off + idx_k] * (wk * cont_eq).sum(-1)
+        log_p_gen = w_gen.clamp_min(1e-30).log() - ce
+        log_p_cpy = p_non_gen.clamp_min(1e-30).log()
+        tok_nll = -torch.logaddexp(log_p_gen, log_p_cpy)
+
+        if row_weights is not None:
+            rw = row_weights.float()
+            if global_rw_norm:
+                main_loss = (tok_nll.mean(dim=-1) * rw).mean()
+            else:
+                main_loss = (tok_nll.mean(dim=-1) * rw).sum() / rw.sum().clamp_min(1e-12)
+        else:
+            main_loss = tok_nll.mean()
+        loss = main_loss
+        if self.config.moe_layers and self.config.moe_aux_weight > 0.0:
+            loss = loss + self.config.moe_aux_weight * balance
+        if self.config.z_loss_weight > 0.0:
+            loss = loss + (self.config.z_loss_weight * z_loss_scale) * log_z.square().mean()
+        return loss, tok_nll.detach()
+
+    def forward(self, input_ids, labels=None, **_):
+        logits, copy_list, mix_probs, null_list, suffix_pkg = self.distributions(input_ids, aux=False)
+        w_list, cont_toks = suffix_pkg
+        t = input_ids.size(1)
+        w_gen = mix_probs[..., 0:1]
+        cpy_w_total = None
+        for hi, (cpy, nm) in enumerate(zip(copy_list, null_list)):
+            w_h = mix_probs[..., 1 + hi : 2 + hi]
+            if nm is not None:
+                w_gen = w_gen + w_h * nm.unsqueeze(-1)
+            term = w_h * cpy
+            cpy_w_total = term if cpy_w_total is None else (cpy_w_total + term)
+        probs = w_gen * logits.softmax(-1)
+        probs.scatter_add_(-1, input_ids.unsqueeze(1).expand(-1, t, -1), cpy_w_total)
+        suf_off = 1 + self.ptr_heads
+        suf_w_total = None
+        for idx_k, wk in enumerate(w_list):
+            term = mix_probs[..., suf_off + idx_k : suf_off + idx_k + 1] * wk
+            suf_w_total = term if suf_w_total is None else (suf_w_total + term)
+        probs.scatter_add_(-1, cont_toks.unsqueeze(1).expand(-1, t, -1), suf_w_total)
+        logprobs = probs.clamp_min(1e-30).log()
+        loss = None
+        if labels is not None:
+            loss = F.nll_loss(logprobs[:, :-1].reshape(-1, logprobs.size(-1)), labels[:, 1:].reshape(-1))
+        return CausalLMOutput(loss=loss, logits=logprobs)
+
+
+FaroConfig.register_for_auto_class()
+FaroLM.register_for_auto_class("AutoModelForCausalLM")
