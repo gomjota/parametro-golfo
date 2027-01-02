@@ -2314,23 +2314,43 @@ class TelarLM(PreTrainedModel):
             sys.path.insert(0, str(here))
         cfg = getattr(self.config, "ngmem_cfg", None) or {}
         files = cfg.get("files", {})
+        nop = str(getattr(self.config, "_name_or_path", "") or "")
+        roots = [here]
+        if nop and Path(nop).is_dir():
+            roots.append(Path(nop))
+
+        def _ph_file(fn):
+            for root in roots:
+                cand = root / fn
+                if cand.is_file():
+                    return str(cand)
+            if nop and not Path(nop).is_dir():
+                try:
+                    from huggingface_hub import hf_hub_download
+                    sub = str(cfg.get("subfolder", "") or "").strip("/")
+                    prefix = (sub + "/") if sub else ""
+                    return hf_hub_download(repo_id=nop, filename=prefix + fn)
+                except Exception:
+                    pass
+            return str(here / fn)
+
         mem = NgramMemory.__new__(NgramMemory)
         mem.device = torch.device(device)
         mem.orders = ORDERS
         mem.tables = {}
         for order in ORDERS:
             fn = files.get(f"order{order}", f"ngmem_order{order}.safetensors.bin")
-            mem.tables[order] = OrderTable(str(here / fn), device=device)
+            mem.tables[order] = OrderTable(_ph_file(fn), device=device)
         mem.base = BASE_HASH
         mem.mask48 = MASK48
         self._ngmem = mem
         self._phrase_idx = PhraseIndex(
-            str(here / cfg.get("phrase_index", "phrase_index.safetensors.bin")),
-            corpus_path=str(here / cfg.get("corpus", "corpus_tokens.safetensors.bin")),
+            _ph_file(cfg.get("phrase_index", "phrase_index.safetensors.bin")),
+            corpus_path=_ph_file(cfg.get("corpus", "corpus_tokens.safetensors.bin")),
             nrows=int(cfg.get("corpus_rows", 500000)),
             load_keys=True,
         )
-        bp = here / cfg.get("bpe", "bpe_bad.safetensors.bin")
+        bp = Path(_ph_file(cfg.get("bpe", "bpe_bad.safetensors.bin")))
         self._bpe = BpeBadPairs(str(bp), device=device) if bp.is_file() else None
         gate = NgramGate(512, 11, 5, 16, 64)
         gs = getattr(self.config, "ngmem_gate", None) or {}
